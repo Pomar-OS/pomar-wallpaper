@@ -17,7 +17,7 @@ Faz parte do **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, que dá o jei
 - Trocar imagem: ao iniciar a sessão, ao despertar, a cada 5 segundos até todo dia, em ordem ou aleatória
 - Ajuste da foto: Preencher a Tela, Ajustar à Tela, Esticar, Centralizar ou Lado a Lado, com a cor das laterais
 - A tela de bloqueio usa o mesmo fundo; várias telas: uma imagem para todas ou uma por tela
-- Atalhos como no Mac: botão direito na mesa ▸ Alterar Plano de Fundo…, Celeiro ▸ Serviços ▸ Definir Imagem como Plano de Fundo e Fotos ▸ Usar como Plano de Fundo
+- Atalhos como no Mac: botão direito na mesa ▸ Alterar Plano de Fundo…, Arquivos ▸ Serviços ▸ Definir Imagem como Plano de Fundo e Fotos ▸ Usar como Plano de Fundo
 - Serviço leve (systemd do usuário): dorme até a próxima troca; também pela linha de comando, macbook-fundo
 
 ## Usar

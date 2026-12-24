@@ -411,7 +411,7 @@ def ajustes_mapeados_para_o_fillmode():
     jpg(estranho)
     cli('aplicar', str(estranho))
     assert json.dumps('file://' + str(estranho)) in scripts()[-1]
-    # file:// do Celeiro e do Fotos
+    # file:// do app Arquivos e do Fotos
     from urllib.parse import quote
     assert cli('aplicar', 'file://' + quote(str(fotos / 'b.png')))[0] == 0
     assert cfg()['principal']['caminho'] == str(fotos / 'b.png')

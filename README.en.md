@@ -17,7 +17,7 @@ Part of **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, which brings the M
 - Change picture: at login, on wake, every 5 seconds up to every day, in order or shuffled
 - Photo fit: Fill Screen, Fit to Screen, Stretch, Center or Tile, with the side color
 - The lock screen uses the same wallpaper; multiple displays: one picture for all or one per display
-- Mac-like shortcuts: desktop right-click ▸ Change Wallpaper…, Celeiro ▸ Services ▸ Set Desktop Picture and Photos ▸ Use as Wallpaper
+- Mac-like shortcuts: desktop right-click ▸ Change Wallpaper…, Files ▸ Services ▸ Set Desktop Picture and Photos ▸ Use as Wallpaper
 - A lightweight user service (systemd): it sleeps until the next change; also from the command line, macbook-fundo
 
 ## Use
