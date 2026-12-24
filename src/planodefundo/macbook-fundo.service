@@ -1,0 +1,18 @@
+# Plano de Fundo: troca de imagem, quadro do fundo dinâmico, despertar e fuso (macbook-fundo vigiar).
+# Parado, só espera: acorda na próxima troca, ao desbloquear a tela ou a cada 10 minutos.
+[Unit]
+Description=Plano de Fundo (troca de imagem e fundo dinâmico)
+PartOf=graphical-session.target
+After=plasma-plasmashell.service
+
+[Service]
+ExecStart=/usr/local/bin/macbook-fundo vigiar
+Restart=on-failure
+RestartSec=10
+Nice=10
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+MemoryMax=64M
+
+[Install]
+WantedBy=plasma-workspace.target

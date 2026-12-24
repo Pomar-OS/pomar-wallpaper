@@ -1,0 +1,1263 @@
+#!/usr/bin/env python3
+"""Plano de Fundo no estilo do macOS: escolha, aparência (automático, dinâmico, claro, escuro), cores, pastas,
+troca de imagem, ajuste à tela, tela de bloqueio e várias telas. A interface é o módulo "Plano de Fundo" dos Ajustes
+(kcm_macbook_fundo); este programa faz o trabalho e também roda como serviço leve do usuário (vigiar).
+
+Uso:
+  macbook-fundo aplicar ALVO [--aparencia automatico|dinamico|claro|escuro] [--ajuste preencher|ajustar|esticar|
+                       centralizar|lado-a-lado] [--cor-lateral #rrggbb] [--trocar 5|60|300|900|1800|3600|login|
+                       despertar|diario] [--aleatorio|--sem-aleatorio] [--tela N]
+        ALVO: id de pacote (MacTahoe, Pomar-…), arquivo de imagem, cor:#rrggbb, pasta:/caminho (ou uma pasta),
+              categoria:dinamico|paisagem|terra|abstrato
+  macbook-fundo opcoes [as mesmas opções]      muda só as opções da escolha atual
+  macbook-fundo todas-as-telas sim|nao
+  macbook-fundo pasta-adicionar CAMINHO | pasta-remover CAMINHO
+  macbook-fundo local LAT LON | local auto      onde fica o sol do fundo dinâmico
+  macbook-fundo padrao                          volta ao fundo padrão (o da marca, ou MacTahoe automático)
+  macbook-fundo estado [--json] | listar [--json] | quadro [--json]
+  macbook-fundo atualizar [--motivo login|despertar|tempo|aparencia|fuso] [--modo claro|escuro]
+  macbook-fundo vigiar                          serviço: troca de imagem, quadro do dinâmico, despertar e fuso
+
+Configuração: ~/.config/macbook-fundo.json (o antigo ~/.config/macbook-fundo, com um caminho, é migrado).
+Estado: ~/.local/state/macbook-fundo.json. Nada de rede: o sol é calculado aqui.
+
+Ambiente (testes): MACBOOK_FUNDO_DIRS (pastas de pacotes, separadas por :), MACBOOK_FUNDO_PLASMA (arquivo onde
+gravar os scripts do Plasma em vez de chamá-lo), MACBOOK_FUNDO_TELAS (telas falsas: "1680x1050,1920x1080"),
+MACBOOK_FUNDO_AGORA (data e hora falsas, ISO 8601), MACBOOK_FUNDO_FUSO (fuso, ex.: America/Sao_Paulo),
+MACBOOK_FUNDO_ZONAS (o zone1970.tab), MACBOOK_FUNDO_NOTIF (config.json da Central de Notificações).
+"""
+import fcntl
+import json
+import math
+import os
+import random
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:                                   # pragma: no cover
+    ZoneInfo = None
+
+__version__ = '1.0'
+
+EXTENSOES = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.avif', '.jxl', '.heic', '.heif', '.tif', '.tiff')
+APARENCIAS = ('automatico', 'dinamico', 'claro', 'escuro')
+AJUSTES = {'preencher': 2, 'ajustar': 1, 'esticar': 0, 'centralizar': 6, 'lado-a-lado': 3}
+TROCAS = {'login': 'Ao iniciar a sessão', 'despertar': 'Ao despertar', 5: 'A cada 5 segundos', 60: 'A cada minuto',
+          300: 'A cada 5 minutos', 900: 'A cada 15 minutos', 1800: 'A cada 30 minutos', 3600: 'A cada hora',
+          'diario': 'Todo dia'}
+CATEGORIAS = [('dinamico', 'Dinâmicos'), ('paisagem', 'Paisagens'), ('terra', 'Terra'), ('abstrato', 'Abstratos')]
+# Cores sólidas, como as do macOS (tons sóbrios); "Cor personalizada…" acrescenta outras
+CORES = [('Grafite', '#1d1d1f'), ('Cinza-espacial', '#4a4c50'), ('Prata', '#c6c8cc'), ('Pedra', '#a29b8f'),
+         ('Azul-petróleo', '#1e5a63'), ('Azul', '#1d4f91'), ('Céu', '#5b9fd4'), ('Roxo', '#4d3185'),
+         ('Rosa', '#c45b7e'), ('Laranja', '#c9672b'), ('Amarelo', '#d6b04a'), ('Verde', '#3e6e4b')]
+PADRAO_ID = 'MacTahoe'
+REPOUSO_MAX = 600          # o serviço acorda ao menos a cada 10 min (fuso, relógio, suspensão)
+
+
+# ---------------------------------------------------------------- caminhos
+
+def casa():
+    return os.path.expanduser('~')
+
+
+def dir_config():
+    return os.environ.get('XDG_CONFIG_HOME') or os.path.join(casa(), '.config')
+
+
+def arq_config():
+    return os.path.join(dir_config(), 'macbook-fundo.json')
+
+
+def arq_antigo():
+    return os.path.join(dir_config(), 'macbook-fundo')
+
+
+def arq_estado():
+    return os.path.join(os.environ.get('XDG_STATE_HOME') or os.path.join(casa(), '.local', 'state'),
+                        'macbook-fundo.json')
+
+
+def dir_execucao():
+    return os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
+
+
+def arq_pid():
+    return os.path.join(dir_execucao(), f'macbook-fundo-{os.getuid()}.pid')
+
+
+def dirs_pacotes():
+    v = os.environ.get('MACBOOK_FUNDO_DIRS')
+    if v:
+        return [d for d in v.split(':') if d]
+    dados = os.environ.get('XDG_DATA_HOME') or os.path.join(casa(), '.local', 'share')
+    return ['/usr/share/wallpapers', os.path.join(dados, 'wallpapers')]
+
+
+def pasta_imagens():
+    """A pasta Imagens do usuário (xdg-user-dirs), se existir."""
+    try:
+        for l in open(os.path.join(dir_config(), 'user-dirs.dirs'), encoding='utf-8'):
+            if l.startswith('XDG_PICTURES_DIR='):
+                p = l.split('=', 1)[1].strip().strip('"').replace('$HOME', casa())
+                if os.path.isdir(p) and os.path.realpath(p) != os.path.realpath(casa()):
+                    return p
+    except OSError:
+        pass
+    for n in ('Imagens', 'Pictures'):
+        p = os.path.join(casa(), n)
+        if os.path.isdir(p):
+            return p
+    return None
+
+
+# ---------------------------------------------------------------- json e kconfig
+
+def ler_json(caminho, padrao=None):
+    try:
+        with open(caminho, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return padrao
+
+
+def gravar_json(caminho, dados):
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    tmp = f'{caminho}.{os.getpid()}.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(dados, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, caminho)
+
+
+def kconfig_gravar(caminho, mudancas):
+    """Grava chaves num arquivo do KConfig sem mexer no resto. mudancas: {('Grupo', 'Sub'): {chave: valor}}.
+    Devolve True se o arquivo mudou."""
+    try:
+        linhas = open(caminho, encoding='utf-8').read().splitlines()
+    except OSError:
+        linhas = []
+    original = list(linhas)
+    for grupos, chaves in mudancas.items():
+        cab = ''.join(f'[{g}]' for g in grupos)
+        try:
+            ini = linhas.index(cab)
+        except ValueError:
+            if linhas and linhas[-1].strip():
+                linhas.append('')
+            linhas.append(cab)
+            ini = len(linhas) - 1
+        fim = ini + 1
+        while fim < len(linhas) and not linhas[fim].startswith('['):
+            fim += 1
+        for k, v in chaves.items():
+            nova = f'{k}={v}'
+            for i in range(ini + 1, fim):
+                if re.match(rf'^{re.escape(k)}(\[\$[a-z]+\])?\s*=', linhas[i]):
+                    linhas[i] = nova
+                    break
+            else:
+                # antes das linhas em branco do fim do grupo
+                pos = fim
+                while pos > ini + 1 and not linhas[pos - 1].strip():
+                    pos -= 1
+                linhas.insert(pos, nova)
+                fim += 1
+    if linhas == original:
+        return False
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    tmp = f'{caminho}.{os.getpid()}.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(linhas) + '\n')
+    os.replace(tmp, caminho)
+    return True
+
+
+def kconfig_ler(caminho, grupos, chave, padrao=None):
+    cab = ''.join(f'[{g}]' for g in grupos)
+    dentro = False
+    try:
+        for l in open(caminho, encoding='utf-8'):
+            l = l.rstrip('\n')
+            if l.startswith('['):
+                dentro = l == cab
+            elif dentro and l.split('=', 1)[0].strip() == chave:
+                return l.split('=', 1)[1]
+    except OSError:
+        pass
+    return padrao
+
+
+# ---------------------------------------------------------------- tempo, fuso e lugar
+
+def agora():
+    """Hora atual (UTC, com fuso). MACBOOK_FUNDO_AGORA finge a hora (ISO; sem fuso = hora local)."""
+    v = os.environ.get('MACBOOK_FUNDO_AGORA')
+    if v:
+        d = datetime.fromisoformat(v)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=fuso_info())
+        return d.astimezone(timezone.utc)
+    return datetime.now(timezone.utc)
+
+
+def fuso():
+    """Nome do fuso: MACBOOK_FUNDO_FUSO, TZ, o link /etc/localtime ou /etc/timezone."""
+    for v in (os.environ.get('MACBOOK_FUNDO_FUSO'), os.environ.get('TZ', '').lstrip(':')):
+        if v and '/' in v and not v.startswith('/'):
+            return v
+    try:
+        alvo = os.path.realpath('/etc/localtime')
+        if '/zoneinfo/' in alvo:
+            return alvo.split('/zoneinfo/', 1)[1]
+    except OSError:
+        pass
+    try:
+        return open('/etc/timezone').read().strip() or 'UTC'
+    except OSError:
+        return 'UTC'
+
+
+def fuso_info():
+    if ZoneInfo:
+        try:
+            return ZoneInfo(fuso())
+        except Exception:
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+def _coord(t):
+    """'-2332' ou '-0463700' (zone1970.tab) em graus."""
+    s, n = (-1 if t[0] == '-' else 1), t[1:]
+    if len(n) in (4, 5):
+        g, m, seg = n[:-2], n[-2:], '0'
+    else:
+        g, m, seg = n[:-4], n[-4:-2], n[-2:]
+    return s * (int(g) + int(m) / 60 + int(seg) / 3600)
+
+
+def lugar_do_fuso(nome=None):
+    """Latitude e longitude aproximadas do fuso (a cidade do zone1970.tab). Sem rede."""
+    nome = nome or fuso()
+    for arq in (os.environ.get('MACBOOK_FUNDO_ZONAS'), '/usr/share/zoneinfo/zone1970.tab',
+                '/usr/share/zoneinfo/zone.tab'):
+        if not arq:
+            continue
+        try:
+            for l in open(arq, encoding='utf-8'):
+                if l.startswith('#'):
+                    continue
+                c = l.rstrip('\n').split('\t')
+                if len(c) >= 3 and c[2] == nome:
+                    m = re.match(r'^([+-]\d+)([+-]\d+)$', c[1])
+                    if m:
+                        return {'lat': round(_coord(m.group(1)), 4), 'lon': round(_coord(m.group(2)), 4),
+                                'nome': nome.split('/')[-1].replace('_', ' '), 'fonte': 'fuso'}
+        except OSError:
+            continue
+    return None
+
+
+def lugar(cfg):
+    """Onde calcular o sol: o lugar escolhido aqui; a cidade do Clima da Central de Notificações; o fuso."""
+    l = cfg.get('local')
+    if isinstance(l, dict) and 'lat' in l and 'lon' in l:
+        return {**l, 'fonte': 'ajustes'}
+    notif = os.environ.get('MACBOOK_FUNDO_NOTIF') or os.path.join(dir_config(), 'macbook-notificacoes', 'config.json')
+    n = ler_json(notif, {}) or {}
+    c = n.get('clima_local') if isinstance(n, dict) else None
+    if isinstance(c, dict) and isinstance(c.get('lat'), (int, float)) and isinstance(c.get('lon'), (int, float)):
+        return {'lat': c['lat'], 'lon': c['lon'], 'nome': c.get('nome', ''), 'fonte': 'clima'}
+    return lugar_do_fuso()
+
+
+def elevacao_sol(lat, lon, quando):
+    """Altura do sol em graus (algoritmo do Almanaque Astronômico, erro < 0,5°). quando: datetime com fuso."""
+    n = quando.timestamp() / 86400.0 + 2440587.5 - 2451545.0
+    L = (280.460 + 0.9856474 * n) % 360
+    g = math.radians((357.528 + 0.9856003 * n) % 360)
+    lam = math.radians(L + 1.915 * math.sin(g) + 0.020 * math.sin(2 * g))
+    eps = math.radians(23.439 - 0.0000004 * n)
+    ra = math.atan2(math.cos(eps) * math.sin(lam), math.cos(lam))
+    dec = math.asin(math.sin(eps) * math.sin(lam))
+    gmst = (18.697374558 + 24.06570982441908 * n) % 24
+    h = math.radians(gmst * 15 + lon) - ra
+    la = math.radians(lat)
+    s = math.sin(la) * math.sin(dec) + math.cos(la) * math.cos(dec) * math.cos(h)
+    return math.degrees(math.asin(max(-1.0, min(1.0, s))))
+
+
+def altura_maxima_sol(lat, quando):
+    """Altura do sol ao meio-dia solar do dia (90° - |latitude - declinação|)."""
+    n = quando.timestamp() / 86400.0 + 2440587.5 - 2451545.0
+    L = (280.460 + 0.9856474 * n) % 360
+    g = math.radians((357.528 + 0.9856003 * n) % 360)
+    lam = math.radians(L + 1.915 * math.sin(g) + 0.020 * math.sin(2 * g))
+    dec = math.degrees(math.asin(math.sin(math.radians(23.439 - 0.0000004 * n)) * math.sin(lam)))
+    return 90 - abs(lat - dec)
+
+
+def sol_subindo(lat, lon, quando):
+    return elevacao_sol(lat, lon, quando + timedelta(minutes=10)) > elevacao_sol(lat, lon, quando)
+
+
+# ---------------------------------------------------------------- quadros do dinâmico
+
+def quadro_pelo_sol(quadros, elev, subindo, maxima=None):
+    """Índice do quadro: o último limite cruzado pelo sol hoje. Subindo: o maior 'sol' <= altura entre os quadros
+    'subindo'; descendo: o menor 'sol' >= altura entre os 'descendo'. Antes do primeiro, vale a noite (o último).
+    maxima: a altura do sol ao meio-dia de hoje. Se o sol não chega aos limites de dia (inverno, latitudes altas),
+    eles encolhem na mesma proporção: o quadro do meio-dia aparece ao meio-dia em qualquer lugar."""
+    pos = max([q.get('sol', 0) for q in quadros] + [0])
+    if maxima is not None and 3 <= maxima - 2 < pos:
+        k = (maxima - 2) / pos
+        quadros = [{**q, 'sol': q['sol'] * k} if q.get('sol', 0) > 0 else q for q in quadros]
+    sub = [(i, q) for i, q in enumerate(quadros) if q.get('fase', 'subindo') != 'descendo']
+    des = [(i, q) for i, q in enumerate(quadros) if q.get('fase') == 'descendo']
+
+    def maior_ate(lista, e):
+        c = [(q.get('sol', 0), i) for i, q in lista if q.get('sol', 0) <= e]
+        return max(c)[1] if c else None
+
+    if subindo:
+        i = maior_ate(sub, elev)
+        if i is not None:
+            return i
+        if des:                                        # antes da alvorada: a noite de ontem
+            return min(des, key=lambda iq: (iq[1].get('sol', 0), -iq[0]))[0]
+        return min((q.get('sol', 0), i) for i, q in sub)[1]
+    c = [(q.get('sol', 0), i) for i, q in des if q.get('sol', 0) >= elev]
+    if c:
+        return min(c)[1]
+    i = maior_ate(sub, 90 if maxima is None else maxima)   # ainda acima dos quadros da tarde: o mais alto de hoje
+    if i is not None:
+        return i
+    return max((q.get('sol', 0), i) for i, q in des)[1] if des else 0
+
+
+def quadro_pela_hora(quadros, local):
+    """Sem lugar conhecido: o quadro de 'hora' mais recente (HH:MM, hora local); antes do primeiro, o último."""
+    m = local.hour * 60 + local.minute
+    hs = []
+    for i, q in enumerate(quadros):
+        try:
+            h, mi = (int(x) for x in str(q.get('hora', '00:00')).split(':')[:2])
+            hs.append((h * 60 + mi, i))
+        except ValueError:
+            continue
+    if not hs:
+        return 0
+    hs.sort()
+    ant = [i for t, i in hs if t <= m]
+    return ant[-1] if ant else hs[-1][1]
+
+
+def escolher_quadro(quadros, lug, quando):
+    """(índice, como): pelo sol se houver lugar, senão pela hora."""
+    if not quadros:
+        return 0, 'nenhum'
+    if lug:
+        e = elevacao_sol(lug['lat'], lug['lon'], quando)
+        return quadro_pelo_sol(quadros, e, sol_subindo(lug['lat'], lug['lon'], quando),
+                               altura_maxima_sol(lug['lat'], quando)), 'sol'
+    return quadro_pela_hora(quadros, quando.astimezone(fuso_info())), 'hora'
+
+
+def proxima_troca_quadro(quadros, lug, quando, limite_h=26):
+    """Segundos até o quadro mudar (passos de 1 min; no máximo ~1 dia)."""
+    atual = escolher_quadro(quadros, lug, quando)[0]
+    for minuto in range(1, limite_h * 60):
+        if escolher_quadro(quadros, lug, quando + timedelta(minutes=minuto))[0] != atual:
+            return minuto * 60
+    return limite_h * 3600
+
+
+# ---------------------------------------------------------------- pacotes de fundo
+
+def _imagens(d):
+    try:
+        return sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(EXTENSOES))
+    except OSError:
+        return []
+
+
+def _tamanho(caminho):
+    m = re.match(r'^(\d+)x(\d+)', os.path.basename(caminho))
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def melhor_imagem(lista, largura=2880):
+    """Dos tamanhos do pacote, o mais próximo da largura pedida (os nomes são LxA.ext)."""
+    if not lista:
+        return None
+    return min(lista, key=lambda c: (abs(_tamanho(c)[0] - largura), c))
+
+
+def ler_pacote(d):
+    ident = os.path.basename(d.rstrip('/'))
+    meta, nome = {}, ident
+    j = ler_json(os.path.join(d, 'metadata.json'))
+    if isinstance(j, dict):
+        meta = j
+        k = j.get('KPlugin', {}) if isinstance(j.get('KPlugin'), dict) else {}
+        nome = k.get('Name[pt_BR]') or k.get('Name') or ident
+    elif os.path.isfile(os.path.join(d, 'metadata.desktop')):
+        for l in open(os.path.join(d, 'metadata.desktop'), encoding='utf-8', errors='replace'):
+            if l.startswith('Name[pt_BR]='):
+                nome = l.split('=', 1)[1].strip()
+                break
+            if l.startswith('Name='):
+                nome = l.split('=', 1)[1].strip()
+    else:
+        return None
+    claras = _imagens(os.path.join(d, 'contents', 'images'))
+    if not claras:
+        return None
+    escuras = _imagens(os.path.join(d, 'contents', 'images_dark'))
+    xp = meta.get('X-Pomar', {}) if isinstance(meta.get('X-Pomar'), dict) else {}
+    din = ler_json(os.path.join(d, 'contents', 'dinamico.json'))
+    quadros = []
+    if isinstance(din, dict) and isinstance(din.get('quadros'), list):
+        for q in din['quadros']:
+            if isinstance(q, dict) and q.get('arquivo') and os.path.isfile(os.path.join(d, 'contents', q['arquivo'])):
+                quadros.append({**q, 'caminho': os.path.join(d, 'contents', q['arquivo'])})
+    mini = next((os.path.join(d, 'contents', f) for f in ('screenshot.jpg', 'screenshot.png', 'screenshot.jpeg')
+                 if os.path.isfile(os.path.join(d, 'contents', f))), None)
+    cat = xp.get('categoria') or ('dinamico' if quadros else ('paisagem' if ident.startswith('MacTahoe') else 'abstrato'))
+    if cat not in dict(CATEGORIAS):
+        cat = 'abstrato'
+    return {'id': ident, 'nome': nome, 'pasta': d, 'categoria': cat, 'ordem': xp.get('ordem', 1000),
+            'claras': claras, 'escuras': escuras, 'quadros': quadros,
+            'miniatura': mini or melhor_imagem(claras, 480), 'cor_media': xp.get('cor_media'),
+            'autor': xp.get('autor') or '', 'licenca': xp.get('licenca') or '', 'fonte': xp.get('fonte') or ''}
+
+
+def pacotes():
+    """Pacotes instalados ({id: pacote}); o do usuário tem precedência sobre o do sistema."""
+    r = {}
+    for base in dirs_pacotes():
+        try:
+            nomes = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for n in nomes:
+            p = ler_pacote(os.path.join(base, n))
+            if p:
+                r[n] = p
+    return r
+
+
+def imagens_da_pasta(p, limite=None):
+    try:
+        it = sorted((e for e in os.scandir(p) if e.is_file() and e.name.lower().endswith(EXTENSOES)
+                     and not e.name.startswith('.')), key=lambda e: e.name.lower())
+    except OSError:
+        return []
+    r = [e.path for e in it]
+    return r[:limite] if limite else r
+
+
+# ---------------------------------------------------------------- configuração
+
+def escolha_padrao():
+    ident = ''
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'comum'))
+        import marca                                   # comum/marca.py: fundo.padrao da marca ativa
+        ident = marca.nome('fundo.padrao', '')
+    except Exception:
+        pass
+    ps = pacotes()
+    if ident not in ps:
+        ident = PADRAO_ID if PADRAO_ID in ps or not ps else sorted(ps)[0]
+    return {'tipo': 'pacote', 'id': ident, 'aparencia': 'dinamico' if ps.get(ident, {}).get('quadros') else 'automatico'}
+
+
+def config_padrao():
+    p = pasta_imagens()
+    return {'versao': 1, 'principal': escolha_padrao(), 'todas_as_telas': True, 'por_tela': {},
+            'pastas': [p] if p else [], 'cores': [], 'local': None}
+
+
+def ler_config():
+    """Lê a configuração; na primeira vez migra o ~/.config/macbook-fundo antigo (um caminho de imagem)."""
+    c = ler_json(arq_config())
+    if not isinstance(c, dict):
+        c = config_padrao()
+        try:
+            antigo = open(arq_antigo(), encoding='utf-8').read().strip()
+        except OSError:
+            antigo = ''
+        if antigo and os.path.isfile(antigo):
+            c['principal'] = {'tipo': 'arquivo', 'caminho': antigo, 'ajuste': 'preencher'}
+        if os.path.isfile(arq_antigo()):
+            gravar_json(arq_config(), c)
+            os.replace(arq_antigo(), arq_antigo() + '.migrado')
+    base = config_padrao() if not all(k in c for k in ('principal', 'pastas')) else {}
+    for k, v in base.items():
+        c.setdefault(k, v)
+    c.setdefault('por_tela', {})
+    c.setdefault('todas_as_telas', True)
+    c.setdefault('cores', [])
+    c.setdefault('local', None)
+    if not isinstance(c.get('principal'), dict):
+        c['principal'] = escolha_padrao()
+    return c
+
+
+def ler_estado():
+    e = ler_json(arq_estado(), {})
+    return e if isinstance(e, dict) else {}
+
+
+class Trava:
+    """Uma alteração por vez (o serviço e a linha de comando gravam os mesmos arquivos)."""
+    def __enter__(self):
+        self.f = open(os.path.join(dir_execucao(), f'macbook-fundo-{os.getuid()}.lock'), 'w')
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def modo_sistema():
+    try:
+        return 'escuro' if open(os.path.join(dir_config(), 'macbook-aparencia')).read().strip() == 'escuro' else 'claro'
+    except OSError:
+        return 'claro'
+
+
+def normalizar_troca(v):
+    if v in (None, '', 'nunca'):
+        return None
+    if v in ('login', 'despertar', 'diario'):
+        return v
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        raise ValueError(f'troca inválida: {v}')
+    if n < 5:
+        raise ValueError('a troca mais rápida é a cada 5 segundos')
+    return n
+
+
+def cor_valida(c):
+    c = (c or '').strip().lower()
+    if re.match(r'^#[0-9a-f]{6}$', c):
+        return c
+    if re.match(r'^#[0-9a-f]{3}$', c):
+        return '#' + ''.join(x * 2 for x in c[1:])
+    raise ValueError(f'cor inválida: {c} (use #rrggbb)')
+
+
+def interpretar_alvo(alvo, ps=None):
+    """ALVO da linha de comando → escolha."""
+    ps = ps if ps is not None else pacotes()
+    if alvo.startswith('cor:'):
+        return {'tipo': 'cor', 'cor': cor_valida(alvo[4:])}
+    if alvo.startswith('categoria:'):
+        cat = alvo[10:]
+        if cat not in dict(CATEGORIAS):
+            raise ValueError(f'categoria desconhecida: {cat}')
+        return {'tipo': 'categoria', 'categoria': cat, 'trocar': 1800, 'aleatorio': True}
+    if alvo.startswith('pasta:') or os.path.isdir(alvo):
+        p = os.path.abspath(os.path.expanduser(alvo[6:] if alvo.startswith('pasta:') else alvo))
+        if not os.path.isdir(p):
+            raise ValueError(f'pasta não encontrada: {p}')
+        return {'tipo': 'pasta', 'caminho': p, 'ajuste': 'preencher', 'trocar': 1800, 'aleatorio': False}
+    if alvo.startswith('file://'):
+        from urllib.parse import unquote
+        alvo = unquote(alvo[7:])
+    if alvo in ps:
+        p = ps[alvo]
+        return {'tipo': 'pacote', 'id': alvo, 'aparencia': 'dinamico' if p['quadros'] else 'automatico'}
+    if os.path.isfile(alvo):
+        return {'tipo': 'arquivo', 'caminho': os.path.abspath(alvo), 'ajuste': 'preencher'}
+    raise ValueError(f'não encontrado: {alvo} (pacote, arquivo, pasta:, cor: ou categoria:)')
+
+
+def aplicar_opcoes(esc, o, ps=None):
+    """Aplica as opções da linha de comando à escolha, validando o que faz sentido para cada tipo."""
+    ps = ps if ps is not None else pacotes()
+    if o.get('aparencia') is not None:
+        a = o['aparencia']
+        if a not in APARENCIAS:
+            raise ValueError(f'aparência inválida: {a}')
+        if esc['tipo'] not in ('pacote', 'categoria'):
+            raise ValueError('aparência vale só para os planos de fundo do sistema')
+        if a == 'dinamico' and esc['tipo'] == 'pacote' and not ps.get(esc['id'], {}).get('quadros'):
+            raise ValueError(f'{esc["id"]} não é dinâmico')
+        esc['aparencia'] = a
+    if o.get('ajuste') is not None:
+        if o['ajuste'] not in AJUSTES:
+            raise ValueError(f'ajuste inválido: {o["ajuste"]}')
+        esc['ajuste'] = o['ajuste']
+    if o.get('cor_lateral') is not None:
+        esc['cor_lateral'] = cor_valida(o['cor_lateral'])
+    if o.get('trocar') is not None:
+        if esc['tipo'] not in ('pasta', 'categoria'):
+            raise ValueError('trocar imagem vale só para pastas e categorias')
+        esc['trocar'] = normalizar_troca(o['trocar'])
+    if o.get('aleatorio') is not None:
+        esc['aleatorio'] = bool(o['aleatorio'])
+    return esc
+
+
+# ---------------------------------------------------------------- troca de imagem (pastas e categorias)
+
+def itens_da_escolha(esc, ps):
+    if esc['tipo'] == 'pasta':
+        return imagens_da_pasta(esc['caminho'])
+    if esc['tipo'] == 'categoria':
+        return [p['id'] for p in sorted(ps.values(), key=lambda p: (p['ordem'], p['nome'].lower()))
+                if p['categoria'] == esc['categoria']]
+    return []
+
+
+def chave_escolha(esc):
+    return f"{esc['tipo']}:{esc.get('caminho') or esc.get('categoria') or ''}"
+
+
+def avancar(est, itens, aleatorio, rnd=random):
+    """Próximo item da rotação; est guarda 'ordem' (embaralhada) e 'atual'. Altera est e devolve o item."""
+    if not itens:
+        return None
+    atual = est.get('atual')
+    if aleatorio:
+        ordem = [x for x in est.get('ordem', []) if x in itens]
+        if set(ordem) != set(itens):
+            ordem = list(itens)
+            rnd.shuffle(ordem)
+        i = ordem.index(atual) if atual in ordem else -1
+        if i + 1 >= len(ordem) and len(ordem) > 1:     # fim da volta: nova ordem, sem repetir o atual logo de cara
+            ordem = list(itens)
+            rnd.shuffle(ordem)
+            if ordem[0] == atual:
+                ordem.append(ordem.pop(0))
+            i = -1
+        est['ordem'] = ordem
+        prox = ordem[i + 1] if ordem else None
+    else:
+        est.pop('ordem', None)
+        lista = list(itens)
+        if atual in lista:
+            prox = lista[(lista.index(atual) + 1) % len(lista)]
+        else:
+            # o atual saiu da pasta: o que vem depois dele em ordem alfabética
+            prox = next((x for x in lista if atual and os.path.basename(x).lower() > os.path.basename(atual).lower()),
+                        lista[0])
+    est['atual'] = prox
+    return prox
+
+
+def deve_trocar(troca, est, motivo, quando):
+    if 'atual' not in est:
+        return True
+    if troca == 'login':
+        return motivo == 'login'
+    if troca == 'despertar':
+        return motivo == 'despertar'
+    ult = est.get('quando', 0)
+    if troca == 'diario':
+        tz = fuso_info()
+        return datetime.fromtimestamp(ult, tz).date() != quando.astimezone(tz).date()
+    if isinstance(troca, int):
+        return quando.timestamp() - ult >= troca - 0.5
+    return False
+
+
+def proxima_rotacao(troca, est, quando):
+    """Segundos até a próxima troca (None: só em evento)."""
+    if isinstance(troca, int):
+        return max(1.0, est.get('quando', 0) + troca - quando.timestamp())
+    if troca == 'diario':
+        tz = fuso_info()
+        l = quando.astimezone(tz)
+        meia = datetime.combine(l.date() + timedelta(days=1), datetime.min.time(), tz)
+        return max(1.0, (meia - l).total_seconds() + 1)
+    return None
+
+
+# ---------------------------------------------------------------- resolver: escolha → o que pintar
+
+def variante(p, aparencia, modo, lug, quando, ps):
+    """Arquivo do pacote conforme a aparência. Sem images_dark, procura o irmão <Id>-Dark (como o MacTahoe)."""
+    irmao = (p['id'][:-6] if p['id'].endswith('-Light') else p['id']) + '-Dark'
+    escuras = p['escuras'] or (ps.get(irmao) or {}).get('claras') or []
+    if aparencia == 'dinamico' and p['quadros']:
+        i, como = escolher_quadro(p['quadros'], lug, quando)
+        return p['quadros'][i]['caminho'], {'quadro': i, 'como': como}
+    if aparencia == 'escuro' or (aparencia in ('automatico', 'dinamico') and modo == 'escuro'):
+        if escuras:
+            return melhor_imagem(escuras), {}
+        if p['quadros']:                               # dinâmico sem images_dark: o quadro mais escuro da noite
+            noite = [q for q in p['quadros'] if q.get('escuro')]
+            if noite:
+                return noite[-1]['caminho'], {}
+    return melhor_imagem(p['claras']), {}
+
+
+def resolver(esc, est, ps, modo, lug, quando):
+    """Devolve o desenho: {'plugin', 'imagem' ou 'cor', 'ajuste', 'cor_lateral', 'nome', ...}."""
+    ajuste = esc.get('ajuste', 'preencher')
+    lateral = esc.get('cor_lateral', '#000000')
+    if esc['tipo'] == 'cor':
+        nome = next((n for n, c in CORES if c == esc['cor']), 'Cor personalizada')
+        return {'plugin': 'org.kde.color', 'cor': esc['cor'], 'nome': nome}
+    if esc['tipo'] == 'arquivo':
+        return {'plugin': 'org.kde.image', 'imagem': esc['caminho'], 'ajuste': ajuste, 'cor_lateral': lateral,
+                'nome': os.path.basename(esc['caminho'])}
+    if esc['tipo'] == 'pasta':
+        atual = est.get('atual')
+        if not atual:
+            return None
+        return {'plugin': 'org.kde.image', 'imagem': atual, 'ajuste': ajuste, 'cor_lateral': lateral,
+                'nome': os.path.basename(esc['caminho'].rstrip('/')) or esc['caminho'], 'item': os.path.basename(atual)}
+    if esc['tipo'] in ('pacote', 'categoria'):
+        ident = esc.get('id') if esc['tipo'] == 'pacote' else est.get('atual')
+        p = ps.get(ident or '')
+        if not p:
+            return None
+        ap = esc.get('aparencia', 'automatico')
+        if ap == 'dinamico' and not p['quadros']:
+            ap = 'automatico'
+        img, extra = variante(p, ap, modo, lug, quando, ps)
+        nome = p['nome'] if esc['tipo'] == 'pacote' else dict(CATEGORIAS)[esc['categoria']]
+        return {'plugin': 'org.kde.image', 'imagem': img, 'ajuste': 'preencher', 'cor_lateral': '#000000',
+                'nome': nome, 'pacote': p['id'], **extra}
+    return None
+
+
+# ---------------------------------------------------------------- Plasma (mesa e tela de bloqueio)
+
+def _qdbus():
+    for c in ('qdbus', '/usr/lib/qt5/bin/qdbus', '/usr/lib/x86_64-linux-gnu/qt5/bin/qdbus'):
+        w = shutil.which(c) if '/' not in c else (c if os.access(c, os.X_OK) else None)
+        if w:
+            return w
+    return None
+
+
+def plasma(js):
+    """Roda um script no Plasma (org.kde.PlasmaShell.evaluateScript) e devolve o que ele imprime.
+    MACBOOK_FUNDO_PLASMA: grava o script nesse arquivo em vez disso (testes)."""
+    falso = os.environ.get('MACBOOK_FUNDO_PLASMA')
+    if falso:
+        with open(falso, 'a', encoding='utf-8') as f:
+            f.write(js + '\n//--\n')
+        if 'screenGeometry' in js:
+            ts = [t for t in os.environ.get('MACBOOK_FUNDO_TELAS', '1680x1050').split(',') if t]
+            return ';'.join(f'{i}:{t}+{i * 2000}+0' for i, t in enumerate(ts))
+        return ''
+    q = _qdbus()
+    if not q:
+        return None
+    try:
+        r = subprocess.run([q, 'org.kde.plasmashell', '/PlasmaShell', 'org.kde.PlasmaShell.evaluateScript', js],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def telas():
+    """[{'indice', 'largura', 'altura', 'x', 'y'}] das telas com mesa."""
+    js = ('var r=[];var ds=desktops();var vistos={};for(var i=0;i<ds.length;i++){var s=ds[i].screen;'
+          'if(s<0||vistos[s])continue;vistos[s]=1;var g=screenGeometry(s);'
+          'r.push(s+":"+g.width+"x"+g.height+"+"+g.x+"+"+g.y);}print(r.join(";"));')
+    out = plasma(js) or ''
+    r = []
+    for t in out.split(';'):
+        m = re.match(r'^(\d+):(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$', t.strip())
+        if m:
+            i, w, h, x, y = (int(v) for v in m.groups())
+            r.append({'indice': i, 'largura': w, 'altura': h, 'x': x, 'y': y})
+    return sorted(r, key=lambda t: t['indice'])
+
+
+def script_mesa(d, tela=None):
+    """Script do Plasma que pinta o desenho d em todas as telas (tela=None) ou numa só."""
+    filtro = '' if tela is None else f'if(d.screen!={int(tela)})continue;'
+    if d['plugin'] == 'org.kde.color':
+        corpo = ("d.wallpaperPlugin='org.kde.color';d.currentConfigGroup=['Wallpaper','org.kde.color','General'];"
+                 f"d.writeConfig('Color',{json.dumps(d['cor'])});")
+    else:
+        url = 'file://' + d['imagem']
+        corpo = ("d.wallpaperPlugin='org.kde.image';d.currentConfigGroup=['Wallpaper','org.kde.image','General'];"
+                 f"d.writeConfig('FillMode',{AJUSTES.get(d.get('ajuste', 'preencher'), 2)});"
+                 f"d.writeConfig('Color',{json.dumps(d.get('cor_lateral', '#000000'))});"
+                 f"d.writeConfig('Image',{json.dumps(url)});")
+    return f'var ds=desktops();for(var i=0;i<ds.length;i++){{var d=ds[i];{filtro}{corpo}}}'
+
+
+def gravar_bloqueio(d):
+    """A tela de bloqueio usa o mesmo fundo da mesa (kscreenlockerrc). Devolve True se mudou."""
+    arq = os.path.join(dir_config(), 'kscreenlockerrc')
+    if d['plugin'] == 'org.kde.color':
+        return kconfig_gravar(arq, {('Greeter',): {'WallpaperPlugin': 'org.kde.color'},
+                                    ('Greeter', 'Wallpaper', 'org.kde.color', 'General'): {'Color': d['cor']}})
+    return kconfig_gravar(arq, {
+        ('Greeter',): {'WallpaperPlugin': 'org.kde.image'},
+        ('Greeter', 'Wallpaper', 'org.kde.image', 'General'): {
+            'Image': 'file://' + d['imagem'], 'FillMode': str(AJUSTES.get(d.get('ajuste', 'preencher'), 2)),
+            'Color': d.get('cor_lateral', '#000000')}})
+
+
+def assinatura(d):
+    return json.dumps({k: d.get(k) for k in ('plugin', 'imagem', 'cor', 'ajuste', 'cor_lateral')}, sort_keys=True)
+
+
+# ---------------------------------------------------------------- atualizar (o "tique" do serviço)
+
+def escolhas_ativas(cfg):
+    """[(chave do estado, tela ou None, escolha)]: uma para todas as telas, ou uma por tela."""
+    if cfg.get('todas_as_telas', True):
+        return [('todas', None, cfg['principal'])]
+    r = [('tela0', 0, cfg['principal'])]
+    for k, e in sorted(cfg.get('por_tela', {}).items()):
+        if k.isdigit() and int(k) > 0 and isinstance(e, dict):
+            r.append((f'tela{k}', int(k), e))
+    return r
+
+
+def atualizar(motivo='tempo', modo=None, forcar=False):
+    """Recalcula o fundo de cada tela, troca o que mudou (mesa e bloqueio) e devolve os segundos até a próxima
+    vez que algo pode mudar (None: só em evento)."""
+    with Trava():
+        cfg = ler_config()
+        est = ler_estado()
+        ps = pacotes()
+        modo = modo or modo_sistema()
+        lug = lugar(cfg)
+        quando = agora()
+        prox = []
+        mudou = False
+        telas_est = est.setdefault('telas', {})
+        for chave, tela, esc in escolhas_ativas(cfg):
+            te = telas_est.setdefault(chave, {})
+            if esc['tipo'] in ('pasta', 'categoria'):
+                ce = chave_escolha(esc)
+                if te.get('escolha') != ce:
+                    te.clear()
+                    te['escolha'] = ce
+                itens = itens_da_escolha(esc, ps)
+                troca = esc.get('trocar')
+                aleat = bool(esc.get('aleatorio'))
+                if itens:
+                    if 'atual' not in te:              # primeira vez: o primeiro (ou um ao acaso)
+                        if aleat:
+                            avancar(te, itens, True)
+                        else:
+                            te['atual'] = itens[0]
+                        te['quando'] = quando.timestamp()
+                    elif te['atual'] not in itens or deve_trocar(troca, te, motivo, quando):
+                        avancar(te, itens, aleat)      # sumiu da pasta, ou chegou a hora
+                        te['quando'] = quando.timestamp()
+                s = proxima_rotacao(troca, te, quando)
+                if s:
+                    prox.append(s)
+            else:
+                for k in ('escolha', 'atual', 'ordem', 'quando'):
+                    te.pop(k, None)
+            d = resolver(esc, te, ps, modo, lug, quando)
+            sumiu = (esc['tipo'] == 'pacote' and not d) or (esc['tipo'] == 'arquivo'
+                                                             and not os.path.exists(esc.get('caminho', '')))
+            if sumiu:
+                d = resolver(escolha_padrao(), te, ps, modo, lug, quando)   # o pacote ou a foto sumiu: o padrão
+            if not d:
+                continue
+            p = ps.get(d.get('pacote') or '')
+            if p and p['quadros'] and d.get('quadro') is not None:
+                prox.append(proxima_troca_quadro(p['quadros'], lug, quando))
+            a = assinatura(d)
+            if forcar or te.get('aplicado') != a:
+                if plasma(script_mesa(d, tela)) is not None:
+                    te['aplicado'] = a
+                    mudou = True
+                else:
+                    prox.append(15)                    # o Plasma ainda não subiu (início da sessão): de novo logo
+            te['nome'] = d.get('nome', '')
+            te['desenho'] = d
+            if chave in ('todas', 'tela0'):
+                if gravar_bloqueio(d):
+                    mudou = True
+        for k in list(telas_est):
+            if k not in [c for c, _, _ in escolhas_ativas(cfg)]:
+                del telas_est[k]
+        est['motivo'] = motivo
+        est['atualizado'] = quando.timestamp()
+        gravar_json(arq_estado(), est)
+    return (min(prox) if prox else None), mudou
+
+
+def avisar_servico():
+    """Pede ao serviço (se estiver rodando) para reler a configuração. Com a hora fingida (MACBOOK_FUNDO_AGORA),
+    não: o serviço, na hora de verdade, desfaria o quadro escolhido."""
+    if os.environ.get('MACBOOK_FUNDO_AGORA'):
+        return False
+    try:
+        pid = int(open(arq_pid()).read().strip())
+        if 'macbook-fundo' in open(f'/proc/{pid}/cmdline', 'rb').read().decode(errors='replace'):
+            os.kill(pid, signal.SIGUSR1)
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def salvar_escolha(esc, tela=None, todas=None):
+    with Trava():
+        cfg = ler_config()
+        if todas is not None:
+            cfg['todas_as_telas'] = bool(todas)
+        if tela and int(tela) > 0:
+            cfg['todas_as_telas'] = False
+            cfg.setdefault('por_tela', {})[str(int(tela))] = esc
+        else:
+            cfg['principal'] = esc
+        if esc['tipo'] == 'cor' and esc['cor'] not in [c for _, c in CORES] and esc['cor'] not in cfg['cores']:
+            cfg['cores'] = ([esc['cor']] + cfg['cores'])[:8]
+        if esc['tipo'] == 'pasta' and esc['caminho'] not in cfg['pastas']:
+            cfg['pastas'].append(esc['caminho'])
+        gravar_json(arq_config(), cfg)
+        try:
+            os.remove(arq_antigo())                    # o macbook-aparencia antigo lia este arquivo
+        except OSError:
+            pass
+
+
+def escolha_da_tela(cfg, tela):
+    if tela and int(tela) > 0 and not cfg.get('todas_as_telas', True):
+        return cfg.get('por_tela', {}).get(str(int(tela))) or dict(cfg['principal'])
+    return cfg['principal']
+
+
+# ---------------------------------------------------------------- serviço
+
+def _relogios():
+    return time.clock_gettime(time.CLOCK_BOOTTIME), time.monotonic()
+
+
+def vigiar():
+    """Serviço do usuário: dorme até a próxima troca, acorda ao desbloquear a tela, ao voltar da suspensão,
+    quando o fuso muda e quando a configuração muda (SIGUSR1). Gasta quase nada parado."""
+    os.makedirs(dir_execucao(), exist_ok=True)
+    with open(arq_pid(), 'w') as f:
+        f.write(str(os.getpid()))
+    r, w = os.pipe()
+    os.set_blocking(w, False)
+    signal.set_wakeup_fd(w)
+    pedidos = []
+    signal.signal(signal.SIGUSR1, lambda *a: pedidos.append('config'))
+    signal.signal(signal.SIGHUP, lambda *a: pedidos.append('config'))
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    mon = None
+    try:
+        mon = subprocess.Popen(['dbus-monitor', '--session',
+                                "type='signal',path='/ScreenSaver',interface='org.freedesktop.ScreenSaver',"
+                                "member='ActiveChanged'"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    except OSError:
+        mon = None
+    fuso_ant = fuso()
+    try:
+        espera, _ = atualizar('login')
+    except Exception as e:                              # nunca cai: tenta de novo daqui a pouco
+        print(f'macbook-fundo: {e}', file=sys.stderr)
+        espera = 60
+    ultimo_sinal = ''
+    ultimo_despertar = -10.0
+    resto = ''
+    try:
+        while True:
+            b0, m0 = _relogios()
+            t = REPOUSO_MAX if espera is None else min(REPOUSO_MAX, max(1.0, espera))
+            fontes = [r] + ([mon.stdout] if mon and mon.poll() is None else [])
+            prontos, _, _ = select.select(fontes, [], [], t)
+            motivo = 'tempo'
+            if r in prontos:
+                try:
+                    os.read(r, 512)
+                except OSError:
+                    pass
+            if mon and mon.stdout in prontos:
+                # leitura crua (os.read): com readline, linhas já lidas para o buffer não acordariam o select
+                bloco = os.read(mon.stdout.fileno(), 65536)
+                if not bloco:
+                    mon = None
+                    continue
+                resto += bloco.decode(errors='replace')
+                *linhas, resto = resto.split('\n')
+                desbloqueou = False
+                for linha in linhas:
+                    if 'member=ActiveChanged' in linha:
+                        ultimo_sinal = 'ActiveChanged'
+                    elif ultimo_sinal == 'ActiveChanged' and 'boolean false' in linha:
+                        ultimo_sinal = ''
+                        desbloqueou = True
+                    else:
+                        ultimo_sinal = ''
+                if not desbloqueou or time.monotonic() - ultimo_despertar < 5:
+                    continue                           # nada, ou o mesmo desbloqueio repetido
+                ultimo_despertar = time.monotonic()
+                motivo = 'despertar'                   # a tela foi desbloqueada
+            if pedidos:
+                pedidos.clear()
+                motivo = 'config'
+            b1, m1 = _relogios()
+            if (b1 - b0) - (m1 - m0) > 30:
+                motivo = 'despertar'                   # voltou da suspensão
+            f = fuso()
+            if f != fuso_ant:
+                fuso_ant = f
+                time.tzset()
+                motivo = 'fuso'
+            try:
+                espera, _ = atualizar(motivo)
+            except Exception as e:
+                print(f'macbook-fundo: {e}', file=sys.stderr)
+                espera = 60
+    finally:
+        if mon and mon.poll() is None:
+            mon.terminate()
+        try:
+            os.remove(arq_pid())
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- estado e catálogo (para o módulo dos Ajustes)
+
+def descrever_troca(t):
+    return TROCAS.get(t, f'A cada {t} segundos' if t else 'Nunca')
+
+
+def estado_json():
+    cfg = ler_config()
+    est = ler_estado()
+    ts = telas()
+    r = {'config': cfg, 'modo': modo_sistema(), 'telas': ts, 'lugar': lugar(cfg), 'por_tela': {}}
+    for chave, tela, esc in escolhas_ativas(cfg):
+        te = est.get('telas', {}).get(chave, {})
+        r['por_tela'][str(tela or 0)] = {'escolha': esc, 'nome': te.get('nome', ''), 'desenho': te.get('desenho'),
+                                         'atual': te.get('atual')}
+    return r
+
+
+def variante_de_outro(ident, ps):
+    """MacTahoe-Light e MacTahoe-Dark são as variantes do MacTahoe: na tela, só ele (com Claro e Escuro)."""
+    for suf in ('-Light', '-Dark'):
+        if ident.endswith(suf) and ident[:-len(suf)] in ps:
+            return True
+    return False
+
+
+def catalogo(limite_pasta=400):
+    ps = pacotes()
+    cfg = ler_config()
+    secoes = []
+    for cat, nome in CATEGORIAS:
+        itens = [{'tipo': 'pacote', 'id': p['id'], 'nome': p['nome'], 'miniatura': p['miniatura'],
+                  'dinamico': bool(p['quadros']), 'escuro': bool(p['escuras'] or ps.get(p['id'].removesuffix('-Light') + '-Dark')),
+                  'autor': p['autor'], 'licenca': p['licenca']}
+                 for p in sorted(ps.values(), key=lambda p: (p['ordem'], p['nome'].lower()))
+                 if p['categoria'] == cat and not variante_de_outro(p['id'], ps)]
+        if itens:
+            secoes.append({'id': cat, 'nome': nome, 'itens': itens, 'alternar': cat != 'dinamico' and len(itens) > 1})
+    pastas = []
+    for p in cfg.get('pastas', []):
+        if os.path.isdir(p):
+            todas = imagens_da_pasta(p)
+            pastas.append({'caminho': p, 'nome': os.path.basename(p.rstrip('/')) or p, 'total': len(todas),
+                           'itens': [{'tipo': 'arquivo', 'caminho': c, 'nome': os.path.basename(c)}
+                                     for c in todas[:limite_pasta]]})
+    return {'secoes': secoes, 'cores': [{'nome': n, 'cor': c} for n, c in CORES],
+            'cores_personalizadas': cfg.get('cores', []), 'pastas': pastas,
+            'trocas': [{'valor': str(k), 'nome': v} for k, v in TROCAS.items()],
+            'ajustes': [{'valor': k, 'nome': n} for k, n in (('preencher', 'Preencher a Tela'),
+                                                             ('ajustar', 'Ajustar à Tela'),
+                                                             ('esticar', 'Esticar para Preencher'),
+                                                             ('centralizar', 'Centralizar'),
+                                                             ('lado-a-lado', 'Lado a Lado'))]}
+
+
+# ---------------------------------------------------------------- linha de comando
+
+def _opcoes(args):
+    o = {}
+    i = 0
+    resto = []
+    while i < len(args):
+        a = args[i]
+        if a in ('--aparencia', '--ajuste', '--cor-lateral', '--trocar', '--tela', '--motivo', '--modo'):
+            if i + 1 >= len(args):
+                raise ValueError(f'falta o valor de {a}')
+            o[a[2:].replace('-', '_')] = args[i + 1]
+            i += 2
+            continue
+        if a == '--aleatorio':
+            o['aleatorio'] = True
+        elif a == '--sem-aleatorio':
+            o['aleatorio'] = False
+        elif a == '--json':
+            o['json'] = True
+        elif a == '--forcar':
+            o['forcar'] = True
+        else:
+            resto.append(a)
+        i += 1
+    return o, resto
+
+
+def _depois_de_mudar(o=None):
+    atualizar('manual', forcar=bool(o and o.get('forcar')))
+    avisar_servico()
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ('-h', '--help', 'ajuda'):
+        print(__doc__.strip())
+        return 0 if argv else 1
+    cmd, args = argv[0], argv[1:]
+    try:
+        o, resto = _opcoes(args)
+        if cmd == 'aplicar':
+            if not resto:
+                raise ValueError('informe o que aplicar')
+            ps = pacotes()
+            esc = aplicar_opcoes(interpretar_alvo(resto[0], ps), o, ps)
+            salvar_escolha(esc, o.get('tela'))
+            _depois_de_mudar(o)
+        elif cmd == 'opcoes':
+            ps = pacotes()
+            cfg = ler_config()
+            esc = aplicar_opcoes(dict(escolha_da_tela(cfg, o.get('tela'))), o, ps)
+            salvar_escolha(esc, o.get('tela'))
+            _depois_de_mudar(o)
+        elif cmd == 'todas-as-telas':
+            v = (resto or [''])[0]
+            if v not in ('sim', 'nao', 'não'):
+                raise ValueError('use: todas-as-telas sim|nao')
+            with Trava():
+                cfg = ler_config()
+                cfg['todas_as_telas'] = v == 'sim'
+                gravar_json(arq_config(), cfg)
+            with Trava():
+                est = ler_estado()
+                est.get('telas', {}).clear()           # repinta tudo
+                gravar_json(arq_estado(), est)
+            _depois_de_mudar()
+        elif cmd in ('pasta-adicionar', 'pasta-remover'):
+            if not resto:
+                raise ValueError('informe a pasta')
+            p = os.path.abspath(os.path.expanduser(resto[0]))
+            with Trava():
+                cfg = ler_config()
+                if cmd == 'pasta-adicionar':
+                    if not os.path.isdir(p):
+                        raise ValueError(f'pasta não encontrada: {p}')
+                    if p not in cfg['pastas']:
+                        cfg['pastas'].append(p)
+                else:
+                    cfg['pastas'] = [x for x in cfg['pastas'] if x != p]
+                gravar_json(arq_config(), cfg)
+        elif cmd == 'local':
+            with Trava():
+                cfg = ler_config()
+                if resto[:1] == ['auto']:
+                    cfg['local'] = None
+                elif len(resto) >= 2:
+                    lat, lon = float(resto[0]), float(resto[1])
+                    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                        raise ValueError('latitude ou longitude fora do intervalo')
+                    cfg['local'] = {'lat': lat, 'lon': lon, 'nome': ' '.join(resto[2:])}
+                else:
+                    raise ValueError('use: local LAT LON | local auto')
+                gravar_json(arq_config(), cfg)
+            _depois_de_mudar()
+        elif cmd == 'padrao':
+            salvar_escolha(escolha_padrao(), None, True)
+            _depois_de_mudar({'forcar': True})
+        elif cmd == 'atualizar':
+            m = o.get('motivo', 'tempo')
+            if o.get('modo') and o['modo'] not in ('claro', 'escuro'):
+                raise ValueError('modo: claro ou escuro')
+            espera, mudou = atualizar(m, o.get('modo'), bool(o.get('forcar')))
+            if m not in ('login',):
+                avisar_servico()
+            if o.get('json'):
+                print(json.dumps({'proxima': espera, 'mudou': mudou}))
+        elif cmd == 'vigiar':
+            vigiar()
+        elif cmd == 'estado':
+            e = estado_json()
+            if o.get('json'):
+                print(json.dumps(e, ensure_ascii=False))
+            else:
+                for t, v in e['por_tela'].items():
+                    esc = v['escolha']
+                    d = v.get('desenho') or {}
+                    print(f"Tela {t}: {v['nome'] or '—'} ({esc['tipo']})")
+                    if d.get('imagem'):
+                        print(f"  imagem: {d['imagem']}")
+                    if d.get('cor'):
+                        print(f"  cor: {d['cor']}")
+                    if esc.get('aparencia'):
+                        print(f"  aparência: {esc['aparencia']}")
+                    if esc['tipo'] in ('pasta', 'categoria'):
+                        print(f"  trocar: {descrever_troca(esc.get('trocar'))}"
+                              f"{' (ordem aleatória)' if esc.get('aleatorio') else ''}")
+                print(f"Todas as telas: {'sim' if e['config']['todas_as_telas'] else 'não'}")
+                l = e['lugar']
+                print(f"Sol calculado para: {l['nome'] or '?'} ({l['lat']:.2f}, {l['lon']:.2f}; {l['fonte']})" if l
+                      else 'Sol: sem lugar conhecido (vale a hora de cada quadro)')
+        elif cmd == 'listar':
+            c = catalogo()
+            if o.get('json'):
+                print(json.dumps(c, ensure_ascii=False))
+            else:
+                for s in c['secoes']:
+                    print(f"{s['nome']}:")
+                    for i in s['itens']:
+                        print(f"  {i['id']}\t{i['nome']}{' (dinâmico)' if i['dinamico'] else ''}")
+                print('Cores:')
+                for x in c['cores']:
+                    print(f"  cor:{x['cor']}\t{x['nome']}")
+                for p in c['pastas']:
+                    print(f"Pasta {p['nome']}: {p['total']} imagens\tpasta:{p['caminho']}")
+        elif cmd == 'quadro':
+            cfg = ler_config()
+            ps = pacotes()
+            ident = resto[0] if resto else (cfg['principal'].get('id') or '')
+            p = ps.get(ident)
+            if not p or not p['quadros']:
+                raise ValueError(f'{ident or "o fundo atual"} não é dinâmico')
+            lug, q = lugar(cfg), agora()
+            i, como = escolher_quadro(p['quadros'], lug, q)
+            r = {'pacote': ident, 'quadro': i, 'arquivo': p['quadros'][i]['arquivo'], 'como': como,
+                 'elevacao': round(elevacao_sol(lug['lat'], lug['lon'], q), 2) if lug else None,
+                 'proxima': proxima_troca_quadro(p['quadros'], lug, q)}
+            print(json.dumps(r, ensure_ascii=False) if o.get('json') else
+                  f"{ident}: quadro {i} ({r['arquivo']}), pelo {como}; sol a {r['elevacao']}°; "
+                  f"muda em {r['proxima'] // 60} min")
+        else:
+            print(f'comando desconhecido: {cmd}\n\n{__doc__.strip()}', file=sys.stderr)
+            return 1
+    except ValueError as e:
+        print(f'macbook-fundo: {e}', file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
