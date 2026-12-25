@@ -23,6 +23,7 @@ BASE = Path(tempfile.mkdtemp(prefix='teste-fundo-'))
 CASA = BASE / 'casa'
 PAC = BASE / 'wallpapers'
 PLASMA = BASE / 'plasma.js'
+MESA = BASE / 'mesa.json'          # o que o Plasma "mostra" (MACBOOK_FUNDO_MESA), nos casos de persistência
 for v in ('XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'MACBOOK_FUNDO_AGORA', 'TZ', 'MARCA'):
     os.environ.pop(v, None)
 os.environ.update(HOME=str(CASA), XDG_RUNTIME_DIR=str(BASE / 'run'), MACBOOK_FUNDO_DIRS=str(PAC),
@@ -81,8 +82,9 @@ def montar():
     """Casa e pacotes do zero a cada caso."""
     for p in (CASA, PAC, BASE / 'marca', BASE / 'fotos'):
         shutil.rmtree(p, ignore_errors=True)
-    for p in (BASE / 'notif.json', PLASMA):
+    for p in (BASE / 'notif.json', PLASMA, MESA):
         p.unlink(missing_ok=True)
+    os.environ.pop('MACBOOK_FUNDO_MESA', None)
     (CASA / '.config').mkdir(parents=True)
     pacote('MacTahoe', None, escuro=True, json_meta=False)
     pacote('MacTahoe-Light', None, escuro=False)
@@ -649,6 +651,243 @@ def servico_troca_sozinho_e_relê_a_config():
         p.terminate()
         p.wait(5)
     assert not pid.exists()
+
+
+# ---------------------------------------------------------------- persistência: a última escolha vale, venha de onde vier
+def mesa_ligar(modo='claro', telas=1):
+    """Liga o Plasma falso que guarda o que está na mesa (como o appletsrc de verdade)."""
+    os.environ['MACBOOK_FUNDO_MESA'] = str(MESA)
+    MESA.write_text(json.dumps({str(i): {'plugin': 'org.kde.image', 'valor': '', 'ajuste': ''} for i in range(telas)}))
+    (CASA / '.config/macbook-aparencia').write_text(modo)
+
+
+def plasma_escolhe(valor, plugin='org.kde.image', tela=0, ajuste='2'):
+    """Alguém escolhe o fundo por fora do macbook-fundo (diálogo do Plasma, plasma-apply-wallpaperimage)."""
+    m = json.loads(MESA.read_text())
+    m[str(tela)] = {'plugin': plugin, 'valor': valor, 'ajuste': ajuste}
+    MESA.write_text(json.dumps(m))
+
+
+def na_mesa(tela=0):
+    return json.loads(MESA.read_text())[str(tela)]['valor']
+
+
+def trocar_modo(m):
+    """Como o macbook-aparencia faz: grava o modo e pede ao macbook-fundo para refazer."""
+    (CASA / '.config/macbook-aparencia').write_text(m)
+    assert cli('atualizar', '--motivo', 'aparencia', '--modo', m)[0] == 0
+
+
+@caso
+def escolha_no_plasma_sobrevive_ao_reinicio_e_ao_claro_escuro():
+    fotos = montar()
+    mesa_ligar('claro')
+    cli('aplicar', 'MacTahoe')
+    assert na_mesa().endswith('MacTahoe/contents/images/2880x1800.jpg'), na_mesa()
+    plasma_escolhe('file://' + str(fotos / 'a.jpg'), ajuste='1')
+    f.atualizar('login')                               # reinício: o serviço sobe com a sessão
+    assert cfg()['principal'] == {'tipo': 'arquivo', 'caminho': str(fotos / 'a.jpg'), 'ajuste': 'ajustar'}, cfg()
+    assert na_mesa() == 'file://' + str(fotos / 'a.jpg')
+    assert str(fotos / 'a.jpg') in bloqueio()          # a tela de bloqueio acompanha
+    assert est()['adotado']['escolha']['tipo'] == 'arquivo'
+    for m in ('escuro', 'claro', 'escuro'):
+        trocar_modo(m)
+        assert na_mesa() == 'file://' + str(fotos / 'a.jpg'), (m, na_mesa())
+    # nome com espaço (o Plasma grava %20)
+    jpg(fotos / 'minha foto.jpg')
+    plasma_escolhe('file://' + str(fotos / 'minha%20foto.jpg'))
+    f.atualizar('login')
+    assert cfg()['principal']['caminho'] == str(fotos / 'minha foto.jpg'), cfg()
+
+
+@caso
+def variantes_do_mactahoe_e_pacote_inteiro_pelo_plasma():
+    montar()
+    mesa_ligar('escuro')
+    cli('aplicar', 'Pomar-Serra')
+    # no modo escuro, a imagem do MacTahoe-Dark = MacTahoe no Automático (o caso do MacBook)
+    plasma_escolhe('file://' + str(PAC / 'MacTahoe-Dark/contents/images/2880x1800.jpg'))
+    f.atualizar('login')
+    assert cfg()['principal'] == {'tipo': 'pacote', 'id': 'MacTahoe', 'aparencia': 'automatico'}, cfg()
+    trocar_modo('claro')
+    assert '/MacTahoe/contents/images/' in na_mesa(), na_mesa()
+    # no modo claro, escolher a escura fixa o Escuro: trocar de modo não a desfaz
+    plasma_escolhe('file://' + str(PAC / 'MacTahoe-Dark/contents/images/2880x1800.jpg'))
+    f.atualizar('tempo')
+    assert cfg()['principal'] == {'tipo': 'pacote', 'id': 'MacTahoe', 'aparencia': 'escuro'}, cfg()
+    for m in ('escuro', 'claro'):
+        trocar_modo(m)
+        assert 'images_dark' in na_mesa() or 'MacTahoe-Dark' in na_mesa(), (m, na_mesa())
+    # o diálogo do Plasma grava a pasta do pacote
+    plasma_escolhe(str(PAC / 'Pomar-Lago') + '/')
+    f.atualizar('tempo')
+    assert cfg()['principal'] == {'tipo': 'pacote', 'id': 'Pomar-Lago', 'aparencia': 'automatico'}, cfg()
+    assert 'Pomar-Lago/contents/images/' in na_mesa()
+
+
+@caso
+def cor_e_outros_plugins_do_plasma():
+    montar()
+    mesa_ligar('claro')
+    cli('aplicar', 'Pomar-Serra')
+    plasma_escolhe('29,79,145', plugin='org.kde.color')
+    f.atualizar('login')
+    assert cfg()['principal'] == {'tipo': 'cor', 'cor': '#1d4f91'}, cfg()
+    assert 'org.kde.color' in bloqueio()
+    # apresentação de slides do Plasma: o macbook-fundo não pinta por cima, nem ao trocar de modo
+    plasma_escolhe('', plugin='org.kde.slideshow')
+    f.atualizar('tempo')
+    assert cfg()['principal'] == {'tipo': 'plasma', 'plugin': 'org.kde.slideshow'}, cfg()
+    trocar_modo('escuro')
+    f.atualizar('login')
+    assert json.loads(MESA.read_text())['0']['plugin'] == 'org.kde.slideshow'
+    r, out, _ = cli('estado')
+    assert r == 0 and 'plasma' in out, out
+    # e escolher de novo nos Ajustes volta a valer
+    cli('aplicar', 'Pomar-Onda')
+    assert 'Pomar-Onda' in na_mesa() and cfg()['principal']['id'] == 'Pomar-Onda'
+
+
+@caso
+def pintado_por_cima_sem_ser_escolha_volta_ao_escolhido():
+    """O macbook-layout antigo (e as instalações) pintavam o MacTahoe direto no Plasma; o estado dizia que estava
+    tudo certo e o fundo escolhido sumia. Sem registro do que estava na mesa, a escolha gravada manda."""
+    montar()
+    mesa_ligar('escuro', telas=2)
+    cli('aplicar', 'Pomar-Serra')
+    e = est()
+    e.pop('mesa')                                      # estado da versão antiga
+    (CASA / '.local/state/macbook-fundo.json').write_text(json.dumps(e))
+    plasma_escolhe('file://' + str(PAC / 'MacTahoe-Dark/contents/images/2880x1800.jpg'))
+    f.atualizar('login')
+    assert cfg()['principal']['id'] == 'Pomar-Serra', cfg()
+    assert 'Pomar-Serra' in na_mesa() and 'Pomar-Serra' in na_mesa(1)
+    # tela nova (monitor ligado) com o fundo padrão do Plasma: recebe o escolhido, sem virar escolha
+    m = json.loads(MESA.read_text())
+    m['2'] = {'plugin': 'org.kde.image', 'valor': '', 'ajuste': ''}
+    MESA.write_text(json.dumps(m))
+    f.atualizar('tempo')
+    assert cfg()['principal']['id'] == 'Pomar-Serra' and 'Pomar-Serra' in na_mesa(2)
+
+
+@caso
+def dinamico_e_pasta_nao_pintam_por_cima_da_escolha_no_plasma():
+    fotos = montar()
+    mesa_ligar('claro')
+    os.environ['MACBOOK_FUNDO_AGORA'] = '2026-06-21T10:00'
+    cli('aplicar', 'Pomar-Pomar')
+    antes = na_mesa()
+    plasma_escolhe('file://' + str(fotos / 'c.jpg'))
+    os.environ['MACBOOK_FUNDO_AGORA'] = '2026-06-21T21:00'   # outro quadro
+    f.atualizar('tempo')
+    assert na_mesa() == 'file://' + str(fotos / 'c.jpg') != antes and cfg()['principal']['tipo'] == 'arquivo'
+    # pasta com troca a cada 5 s: a escolha no Plasma também vence a troca
+    cli('aplicar', str(fotos), '--trocar', '5')
+    plasma_escolhe('file://' + str(PAC / 'Pomar-Onda/contents/images/2880x1800.jpg'))
+    os.environ['MACBOOK_FUNDO_AGORA'] = '2026-06-21T21:10'
+    f.atualizar('tempo')
+    assert cfg()['principal'] == {'tipo': 'pacote', 'id': 'Pomar-Onda', 'aparencia': 'automatico'}, cfg()
+    assert 'Pomar-Onda' in na_mesa()
+
+
+@caso
+def nossa_propria_pintura_nao_vira_escolha_e_a_ultima_vence():
+    fotos = montar()
+    mesa_ligar('claro')
+    cli('aplicar', 'MacTahoe')
+    trocar_modo('escuro')                              # o Automático troca a variante...
+    assert 'images_dark' in na_mesa()
+    assert cfg()['principal'] == {'tipo': 'pacote', 'id': 'MacTahoe', 'aparencia': 'automatico'}   # ...sem virar escolha
+    assert 'adotado' not in est()
+    # Plasma → Ajustes → Plasma: sempre a última
+    plasma_escolhe('file://' + str(fotos / 'a.jpg'))
+    cli('aplicar', 'Pomar-Lago')
+    assert cfg()['principal']['id'] == 'Pomar-Lago' and 'Pomar-Lago' in na_mesa()
+    plasma_escolhe('file://' + str(fotos / 'c.jpg'))
+    r, out, _ = cli('estado', '--json')                # abrir os Ajustes já mostra a escolha feita por fora
+    assert json.loads(out)['por_tela']['0']['escolha']['caminho'] == str(fotos / 'c.jpg'), out
+    f.atualizar('login')
+    assert cfg()['principal']['caminho'] == str(fotos / 'c.jpg') and na_mesa().endswith('c.jpg')
+    # foto que sumiu depois de escolhida no Plasma: o padrão aparece, a escolha fica gravada
+    (fotos / 'c.jpg').unlink()
+    f.atualizar('login')
+    assert cfg()['principal']['caminho'] == str(fotos / 'c.jpg') and 'MacTahoe' in na_mesa()
+
+
+@caso
+def varias_telas_adota_so_a_tela_mudada():
+    fotos = montar()
+    mesa_ligar('claro', telas=2)
+    os.environ['MACBOOK_FUNDO_TELAS'] = '1680x1050,1920x1080'
+    cli('aplicar', 'Pomar-Serra')
+    cli('todas-as-telas', 'nao')
+    cli('aplicar', 'Pomar-Lago', '--tela', '1')
+    plasma_escolhe('file://' + str(fotos / 'b.png'), tela=1)
+    f.atualizar('login')
+    c = cfg()
+    assert c['principal']['id'] == 'Pomar-Serra' and c['por_tela']['1']['caminho'] == str(fotos / 'b.png'), c
+    assert 'Pomar-Serra' in na_mesa(0) and na_mesa(1).endswith('b.png')
+    # com "todas as telas", a escolha numa tela vale para todas
+    cli('todas-as-telas', 'sim')
+    plasma_escolhe('file://' + str(fotos / 'a.jpg'), tela=1)
+    f.atualizar('tempo')
+    assert cfg()['principal']['caminho'] == str(fotos / 'a.jpg') and na_mesa(0).endswith('a.jpg')
+
+
+@caso
+def servico_adota_a_escolha_do_plasma_sozinho():
+    import subprocess
+    import time
+    fotos = montar()
+    mesa_ligar('claro')
+    cli('aplicar', 'Pomar-Serra')
+    amb = {**os.environ, 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nao/existe', 'MACBOOK_FUNDO_OLHAR': '0.3'}
+    p = subprocess.Popen([sys.executable, str(MOD), 'vigiar'], env=amb, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.PIPE, text=True)
+    try:
+        time.sleep(1.5)
+        plasma_escolhe('file://' + str(fotos / 'a.jpg'))
+        rc = CASA / '.config/plasma-org.kde.plasma.desktop-appletsrc'
+        rc.write_text('[Containments][1]\n')          # o Plasma regravou o appletsrc
+        for _ in range(40):
+            if cfg()['principal'].get('tipo') == 'arquivo':
+                break
+            time.sleep(0.1)
+        assert cfg()['principal'] == {'tipo': 'arquivo', 'caminho': str(fotos / 'a.jpg'), 'ajuste': 'preencher'}, cfg()
+        assert str(fotos / 'a.jpg') in bloqueio() and p.poll() is None
+    finally:
+        p.terminate()
+        p.wait(5)
+
+
+@caso
+def layout_nao_pinta_o_fundo_por_cima():
+    """O macbook-layout (primeiro login, instalação, "Restaurar") pintava o MacTahoe direto no Plasma."""
+    import subprocess
+    lay = AQUI.parent / 'macos' / 'macbook-layout'
+    if not lay.exists():
+        return
+    montar()
+    bin_ = BASE / 'bin'
+    shutil.rmtree(bin_, ignore_errors=True)
+    bin_.mkdir()
+    log = BASE / 'layout.log'
+    for n, corpo in (('qdbus', 'printf "%s\\n" "$*" >> "$LOG"; echo 1; echo pronto'), ('gsettings', 'true'),
+                     ('pgrep', 'exit 1'), ('pkill', 'true'), ('macbook-fundo', 'echo "FUNDO $*" >> "$LOG"')):
+        (bin_ / n).write_text(f'#!/bin/sh\n{corpo}\n')
+        (bin_ / n).chmod(0o755)
+    (CASA / '.config/plank/dock1/launchers').mkdir(parents=True)
+    (CASA / '.config/plank/dock1/launchers/01-x.dockitem').write_text('x')
+    amb = {**os.environ, 'PATH': f'{bin_}:/usr/bin:/bin', 'LOG': str(log)}
+    subprocess.run(['bash', str(lay)], env=amb, capture_output=True, timeout=60)
+    t = log.read_text()
+    assert 'evaluateScript' in t and 'if (0) desktops()' in t, t[-800:]
+    assert 'FUNDO atualizar --motivo login --forcar' in t, t
+    # sem o macbook-fundo, continua pintando o MacTahoe do modo
+    (bin_ / 'macbook-fundo').unlink()
+    log.unlink()
+    subprocess.run(['bash', str(lay)], env=amb, capture_output=True, timeout=60)
+    assert 'if (1) desktops()' in log.read_text()
 
 
 def main():

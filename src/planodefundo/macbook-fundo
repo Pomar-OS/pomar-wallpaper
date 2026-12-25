@@ -60,6 +60,8 @@ CORES = [('Grafite', '#1d1d1f'), ('Cinza-espacial', '#4a4c50'), ('Prata', '#c6c8
          ('Rosa', '#c45b7e'), ('Laranja', '#c9672b'), ('Amarelo', '#d6b04a'), ('Verde', '#3e6e4b')]
 PADRAO_ID = 'MacTahoe'
 REPOUSO_MAX = 600          # o serviço acorda ao menos a cada 10 min (fuso, relógio, suspensão)
+OLHAR_MESA = float(os.environ.get('MACBOOK_FUNDO_OLHAR') or 20)   # e olha a data do appletsrc a cada 20 s (só um
+                                                                   # stat): fundo escolhido no diálogo do Plasma
 
 
 # ---------------------------------------------------------------- caminhos
@@ -799,6 +801,134 @@ def script_mesa(d, tela=None):
     return f'var ds=desktops();for(var i=0;i<ds.length;i++){{var d=ds[i];{filtro}{corpo}}}'
 
 
+def chave_desenho(plugin, valor):
+    """O que está pintado, comparável: 'org.kde.image|/caminho/real' ou 'org.kde.color|#rrggbb'.
+    O Plasma guarda a imagem como file://… (às vezes com %20) ou como a pasta de um pacote; a cor como #rrggbb
+    ou 'r,g,b'."""
+    valor = str(valor or '').strip()
+    if plugin == 'org.kde.color':
+        m = re.match(r'^(\d+),(\d+),(\d+)', valor)
+        if m:
+            valor = '#' + ''.join(f'{min(255, int(x)):02x}' for x in m.groups())
+        return f'{plugin}|{valor.lower()}'
+    if plugin == 'org.kde.image':
+        if valor.startswith('file://'):
+            from urllib.parse import unquote
+            valor = unquote(valor[7:])
+        if valor:
+            valor = os.path.realpath(valor).rstrip('/')
+        return f'{plugin}|{valor}'
+    return f'{plugin}|'
+
+
+def chave_de(d):
+    return chave_desenho(d['plugin'], d.get('cor') if d['plugin'] == 'org.kde.color' else d.get('imagem'))
+
+
+def arq_mesa_falsa():
+    return os.environ.get('MACBOOK_FUNDO_MESA')
+
+
+def ler_mesa():
+    """O que o Plasma mostra de verdade em cada tela: {tela: {'plugin', 'valor', 'ajuste'}}, ou None se não der para
+    saber (Plasma fora do ar). Quem escolhe o fundo por outro caminho (o diálogo do próprio Plasma, o
+    plasma-apply-wallpaperimage, um app de terceiros) muda só isto; o macbook-fundo compara e adota a escolha.
+    MACBOOK_FUNDO_MESA (testes): um JSON com esse mesmo formato faz o papel do Plasma."""
+    falso = arq_mesa_falsa()
+    if falso:
+        m = ler_json(falso)
+        return {int(k): v for k, v in m.items()} if isinstance(m, dict) else None
+    if os.environ.get('MACBOOK_FUNDO_PLASMA'):
+        return None
+    js = ("var ds=desktops();var r=[];var vistos={};var at=(typeof currentActivity=='function')?currentActivity():'';"
+          "for(var i=0;i<ds.length;i++){var d=ds[i];if(d.screen<0||vistos[d.screen])continue;"
+          "if(at&&d.activity&&d.activity!=at)continue;vistos[d.screen]=1;var p=d.wallpaperPlugin;"
+          "d.currentConfigGroup=['Wallpaper',p,'General'];"
+          "var v=p=='org.kde.color'?d.readConfig('Color',''):d.readConfig('Image','');"
+          "r.push(d.screen+'\\t'+p+'\\t'+v+'\\t'+d.readConfig('FillMode',''));}print(r.join('\\n'));")
+    out = plasma(js)
+    if out is None:
+        return None
+    r = {}
+    for l in out.splitlines():
+        c = l.split('\t')
+        if len(c) >= 3 and c[0].lstrip('-').isdigit() and c[1]:
+            r[int(c[0])] = {'plugin': c[1], 'valor': c[2], 'ajuste': c[3] if len(c) > 3 else ''}
+    return r or None
+
+
+def pintar_mesa(d, tela=None):
+    """Pinta d no Plasma; True se deu certo. Com a mesa falsa (testes), atualiza o arquivo dela."""
+    if plasma(script_mesa(d, tela)) is None:
+        return False
+    falso = arq_mesa_falsa()
+    if falso:
+        m = ler_json(falso, {}) or {}
+        for k in list(m) or ['0']:
+            if tela is None or int(k) == int(tela):
+                m[k] = {'plugin': d['plugin'], 'valor': d.get('cor') if d['plugin'] == 'org.kde.color'
+                        else 'file://' + d['imagem'], 'ajuste': str(AJUSTES.get(d.get('ajuste', 'preencher'), 2))}
+        gravar_json(falso, m)
+    return True
+
+
+def pacote_da_imagem(caminho, ps):
+    """O pacote que contém a imagem (ou que é a pasta), ou None."""
+    real = os.path.realpath(caminho).rstrip('/')
+    for p in ps.values():
+        base = os.path.realpath(p['pasta']).rstrip('/')
+        if real == base or real.startswith(base + '/'):
+            return p
+    return None
+
+
+def escolha_do_plasma(m, ps, modo, lug, quando):
+    """Transforma o que o Plasma mostra (escolhido por fora) numa escolha do macbook-fundo. A imagem de um pacote
+    vira o pacote: na aparência Automático, se é a que o Automático mostraria agora; senão Claro ou Escuro.
+    Outra imagem vira 'arquivo'; cor vira 'cor'; outro plugin (apresentação, imagem do dia…) vira 'plasma':
+    o macbook-fundo não pinta por cima. None: nada aproveitável (Plasma sem imagem)."""
+    plugin, valor = m.get('plugin') or '', m.get('valor') or ''
+    k = chave_desenho(plugin, valor)
+    if plugin == 'org.kde.color':
+        try:
+            return {'tipo': 'cor', 'cor': cor_valida(k.split('|', 1)[1])}
+        except ValueError:
+            return None
+    if plugin != 'org.kde.image':
+        return {'tipo': 'plasma', 'plugin': plugin} if plugin else None
+    caminho = k.split('|', 1)[1]
+    if not caminho or not os.path.exists(caminho):
+        return None
+    ajuste = next((n for n, v in AJUSTES.items() if str(v) == str(m.get('ajuste'))), 'preencher')
+    p = pacote_da_imagem(caminho, ps)
+    if not p:
+        if os.path.isdir(caminho):
+            return None
+        return {'tipo': 'arquivo', 'caminho': caminho, 'ajuste': ajuste}
+    ident = p['id']
+    for suf in ('-Light', '-Dark'):                    # MacTahoe-Dark é a variante escura do MacTahoe
+        if ident.endswith(suf) and ident[:-len(suf)] in ps:
+            ident = ident[:-len(suf)]
+    base = ps[ident]
+    if os.path.isdir(caminho):                         # o pacote inteiro (diálogo do Plasma)
+        v = 'escuro' if p['id'].endswith('-Dark') else ('claro' if p['id'].endswith('-Light') else modo)
+        return {'tipo': 'pacote', 'id': ident, 'aparencia': 'automatico' if v == modo else v}
+    esc = {'tipo': 'pacote', 'id': ident, 'aparencia': 'automatico'}
+    for ap in (('dinamico', 'automatico') if base['quadros'] else ('automatico',)):
+        d = resolver({**esc, 'aparencia': ap}, {}, ps, modo, lug, quando)
+        if d and chave_de(d) == k:
+            return {**esc, 'aparencia': ap}
+    # a variante do modo atual é o Automático (o padrão do macOS); a do outro modo fica fixa (Claro ou Escuro)
+    escuras = [os.path.realpath(x) for x in base['escuras'] + (ps.get(ident + '-Dark') or {}).get('claras', [])]
+    noite = [os.path.realpath(q['caminho']) for q in base['quadros'] if q.get('escuro')]
+    if caminho in escuras or caminho in noite or p['id'].endswith('-Dark'):
+        return {**esc, 'aparencia': 'automatico' if modo == 'escuro' else 'escuro'}
+    if caminho in [os.path.realpath(x) for x in base['claras'] + (ps.get(ident + '-Light') or {}).get('claras', [])]:
+        tem_escura = bool(escuras or noite)
+        return {**esc, 'aparencia': 'automatico' if modo == 'claro' or not tem_escura else 'claro'}
+    return {'tipo': 'arquivo', 'caminho': caminho, 'ajuste': ajuste}   # um quadro do dinâmico, por exemplo
+
+
 def gravar_bloqueio(d):
     """A tela de bloqueio usa o mesmo fundo da mesa (kscreenlockerrc). Devolve True se mudou."""
     arq = os.path.join(dir_config(), 'kscreenlockerrc')
@@ -842,8 +972,27 @@ def atualizar(motivo='tempo', modo=None, forcar=False):
         prox = []
         mudou = False
         telas_est = est.setdefault('telas', {})
+        mesa = ler_mesa()                              # o que o Plasma mostra de verdade (None: não deu para ler)
+        reg = est.setdefault('mesa', {})               # o que estava pintado na última vez, por tela
         for chave, tela, esc in escolhas_ativas(cfg):
             te = telas_est.setdefault(chave, {})
+            minhas = sorted(s for s in (mesa or {}) if tela is None or s == tela)
+            # Escolhido por fora (diálogo do Plasma, plasma-apply-wallpaperimage…): a última escolha do usuário
+            # vale, venha de onde vier. Vira a escolha gravada, para sobreviver ao reinício e ao claro/escuro.
+            for s in minhas:
+                ant, vivo = reg.get(str(s)), chave_desenho(mesa[s]['plugin'], mesa[s]['valor'])
+                if ant and vivo != ant:
+                    nova = escolha_do_plasma(mesa[s], ps, modo, lug, quando)
+                    if nova and nova != esc:
+                        esc = nova
+                        if tela:
+                            cfg.setdefault('por_tela', {})[str(tela)] = nova
+                        else:
+                            cfg['principal'] = nova
+                        gravar_json(arq_config(), cfg)
+                        te.clear()
+                        est['adotado'] = {'tela': s, 'escolha': nova, 'quando': quando.timestamp()}
+                    break
             if esc['tipo'] in ('pasta', 'categoria'):
                 ce = chave_escolha(esc)
                 if te.get('escolha') != ce:
@@ -874,17 +1023,27 @@ def atualizar(motivo='tempo', modo=None, forcar=False):
             if sumiu:
                 d = resolver(escolha_padrao(), te, ps, modo, lug, quando)   # o pacote ou a foto sumiu: o padrão
             if not d:
+                for s in minhas:                       # 'plasma' (plugin de fora) ou pasta vazia: não pinta
+                    reg[str(s)] = chave_desenho(mesa[s]['plugin'], mesa[s]['valor'])
                 continue
             p = ps.get(d.get('pacote') or '')
             if p and p['quadros'] and d.get('quadro') is not None:
                 prox.append(proxima_troca_quadro(p['quadros'], lug, quando))
             a = assinatura(d)
-            if forcar or te.get('aplicado') != a:
-                if plasma(script_mesa(d, tela)) is not None:
+            k = chave_de(d)
+            # pinta se mudou, ou se a mesa mostra outra coisa (tela nova, ou alguém pintou por cima sem ser escolha)
+            diferente = any(chave_desenho(mesa[s]['plugin'], mesa[s]['valor']) != k for s in minhas)
+            if forcar or te.get('aplicado') != a or diferente:
+                if pintar_mesa(d, tela):
                     te['aplicado'] = a
                     mudou = True
+                    for s in minhas:
+                        reg[str(s)] = k
                 else:
                     prox.append(15)                    # o Plasma ainda não subiu (início da sessão): de novo logo
+            else:
+                for s in minhas:
+                    reg[str(s)] = k
             te['nome'] = d.get('nome', '')
             te['desenho'] = d
             if chave in ('todas', 'tela0'):
@@ -914,6 +1073,16 @@ def avisar_servico():
     return False
 
 
+def esquecer_mesa():
+    """Escolha feita aqui (Ajustes, Arquivos, Fotos, menu da mesa): ela é a mais nova. Esquecer o que estava na
+    mesa faz a próxima atualização pintá-la, em vez de tomar o que o Plasma mostra como escolha feita por fora.
+    Chamar com a Trava."""
+    est = ler_estado()
+    if est.get('mesa'):
+        est['mesa'] = {}
+        gravar_json(arq_estado(), est)
+
+
 def salvar_escolha(esc, tela=None, todas=None):
     with Trava():
         cfg = ler_config()
@@ -929,6 +1098,7 @@ def salvar_escolha(esc, tela=None, todas=None):
         if esc['tipo'] == 'pasta' and esc['caminho'] not in cfg['pastas']:
             cfg['pastas'].append(esc['caminho'])
         gravar_json(arq_config(), cfg)
+        esquecer_mesa()
         try:
             os.remove(arq_antigo())                    # o macbook-aparencia antigo lia este arquivo
         except OSError:
@@ -942,6 +1112,17 @@ def escolha_da_tela(cfg, tela):
 
 
 # ---------------------------------------------------------------- serviço
+
+def arq_appletsrc():
+    return os.path.join(dir_config(), 'plasma-org.kde.plasma.desktop-appletsrc')
+
+
+def _data_arquivo(caminho):
+    try:
+        return os.stat(caminho).st_mtime_ns
+    except OSError:
+        return 0
+
 
 def _relogios():
     return time.clock_gettime(time.CLOCK_BOOTTIME), time.monotonic()
@@ -977,13 +1158,24 @@ def vigiar():
     ultimo_sinal = ''
     ultimo_despertar = -10.0
     resto = ''
+    data_mesa = _data_arquivo(arq_appletsrc())
+    prazo = None
     try:
         while True:
             b0, m0 = _relogios()
-            t = REPOUSO_MAX if espera is None else min(REPOUSO_MAX, max(1.0, espera))
+            if prazo is None:
+                prazo = m0 + (REPOUSO_MAX if espera is None else min(REPOUSO_MAX, max(1.0, espera)))
+            t = max(0.0, min(OLHAR_MESA, prazo - m0))
             fontes = [r] + ([mon.stdout] if mon and mon.poll() is None else [])
             prontos, _, _ = select.select(fontes, [], [], t)
             motivo = 'tempo'
+            if not prontos and not pedidos:
+                b1, m1 = _relogios()
+                dm = _data_arquivo(arq_appletsrc())
+                if dm != data_mesa:
+                    motivo = 'mesa'                    # o Plasma regravou a mesa: talvez um fundo escolhido nele
+                elif m1 < prazo - 0.05 and (b1 - b0) - (m1 - m0) <= 30:
+                    continue                           # nada mudou e ainda não é hora
             if r in prontos:
                 try:
                     os.read(r, 512)
@@ -1026,6 +1218,8 @@ def vigiar():
             except Exception as e:
                 print(f'macbook-fundo: {e}', file=sys.stderr)
                 espera = 60
+            prazo = None
+            data_mesa = _data_arquivo(arq_appletsrc())  # inclui o que nós mesmos pintamos agora
     finally:
         if mon and mon.poll() is None:
             mon.terminate()
@@ -1042,6 +1236,10 @@ def descrever_troca(t):
 
 
 def estado_json():
+    try:
+        atualizar('estado')                            # adota o que foi escolhido por fora antes de mostrar
+    except Exception as e:                             # pragma: no cover
+        print(f'macbook-fundo: {e}', file=sys.stderr)
     cfg = ler_config()
     est = ler_estado()
     ts = telas()
@@ -1155,6 +1353,7 @@ def main(argv=None):
             with Trava():
                 est = ler_estado()
                 est.get('telas', {}).clear()           # repinta tudo
+                est['mesa'] = {}
                 gravar_json(arq_estado(), est)
             _depois_de_mudar()
         elif cmd in ('pasta-adicionar', 'pasta-remover'):
