@@ -432,7 +432,9 @@ def ler_pacote(d):
                 quadros.append({**q, 'caminho': os.path.join(d, 'contents', q['arquivo'])})
     mini = next((os.path.join(d, 'contents', f) for f in ('screenshot.jpg', 'screenshot.png', 'screenshot.jpeg')
                  if os.path.isfile(os.path.join(d, 'contents', f))), None)
-    cat = xp.get('categoria') or ('dinamico' if quadros else ('paisagem' if ident.startswith('MacTahoe') else 'abstrato'))
+    # o MacTahoe (ondas azuis) é abstrato: em Paisagens ele entrava três vezes (MacTahoe, -Light, -Dark) e o
+    # "Alternar Paisagens" caía no fundo azul em vez das fotos
+    cat = xp.get('categoria') or ('dinamico' if quadros else 'abstrato')
     if cat not in dict(CATEGORIAS):
         cat = 'abstrato'
     return {'id': ident, 'nome': nome, 'pasta': d, 'categoria': cat, 'ordem': xp.get('ordem', 1000),
@@ -621,7 +623,7 @@ def itens_da_escolha(esc, ps):
         return imagens_da_pasta(esc['caminho'])
     if esc['tipo'] == 'categoria':
         return [p['id'] for p in sorted(ps.values(), key=lambda p: (p['ordem'], p['nome'].lower()))
-                if p['categoria'] == esc['categoria']]
+                if p['categoria'] == esc['categoria'] and not variante_de_outro(p['id'], ps)]
     return []
 
 

@@ -247,14 +247,19 @@ def lista_pacotes_categorias_e_cores():
     assert set(ps) == {'MacTahoe', 'MacTahoe-Light', 'MacTahoe-Dark', 'Pomar-Pomar', 'Pomar-Serra', 'Pomar-Lago',
                        'Pomar-Onda'}
     assert ps['Pomar-Pomar']['categoria'] == 'dinamico' and len(ps['Pomar-Pomar']['quadros']) == 8
-    assert ps['MacTahoe']['categoria'] == 'paisagem'
+    assert ps['MacTahoe']['categoria'] == 'abstrato'     # ondas azuis: não é paisagem
     assert f.melhor_imagem(ps['Pomar-Lago']['claras']).endswith('2880x1800.jpg')
     c = f.catalogo()
     nomes = [s['id'] for s in c['secoes']]
     assert nomes == ['dinamico', 'paisagem', 'abstrato'], nomes
     pais = next(s for s in c['secoes'] if s['id'] == 'paisagem')
     assert [i['id'] for i in pais['itens']][:2] == ['Pomar-Lago', 'Pomar-Serra']   # pela ordem do X-Pomar
-    assert 'MacTahoe-Light' not in [i['id'] for i in pais['itens']] and 'MacTahoe' in [i['id'] for i in pais['itens']]
+    assert not {'MacTahoe', 'MacTahoe-Light', 'MacTahoe-Dark'} & {i['id'] for i in pais['itens']}
+    # "Alternar Paisagens" gira só pelas fotos: nem o MacTahoe nem as variantes dele (o fundo azul do defeito)
+    itens = f.itens_da_escolha({'tipo': 'categoria', 'categoria': 'paisagem'}, ps)
+    assert itens and not any(i.startswith('MacTahoe') for i in itens), itens
+    abst = f.itens_da_escolha({'tipo': 'categoria', 'categoria': 'abstrato'}, ps)
+    assert 'MacTahoe' in abst and 'MacTahoe-Light' not in abst and 'MacTahoe-Dark' not in abst, abst
     assert 10 <= len(c['cores']) <= 12 and all(len(x['cor']) == 7 for x in c['cores'])
     assert [a['valor'] for a in c['ajustes']] == ['preencher', 'ajustar', 'esticar', 'centralizar', 'lado-a-lado']
     r, out, _ = cli('listar')
@@ -519,7 +524,7 @@ def categoria_troca_entre_os_pacotes():
     os.environ['MACBOOK_FUNDO_AGORA'] = '2026-06-21T10:00:00'
     r, _, err = cli('aplicar', 'categoria:paisagem', '--trocar', '60', '--sem-aleatorio', '--aparencia', 'claro')
     assert r == 0, err
-    assert est()['telas']['todas']['atual'] == 'MacTahoe' or est()['telas']['todas']['atual'] == 'Pomar-Lago'
+    assert est()['telas']['todas']['atual'] == 'Pomar-Lago', est()['telas']['todas']['atual']
     vistos = set()
     for m in range(1, 6):
         os.environ['MACBOOK_FUNDO_AGORA'] = f'2026-06-21T10:{m:02d}:00'
